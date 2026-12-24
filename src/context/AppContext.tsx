@@ -53,10 +53,16 @@ import {
   deleteLocalStaffUser,
   getAnyCachedAuthUser,
   setCachedAuthUser,
-  pushStoreLocalStub,
-  pullStoreLocalStub,
-  flushLocalSyncQueueStub,
+  resolveRecordConflict,
 } from '../utils/localService';
+import {
+  isSupabaseConfigured,
+  signInSupabaseEmail,
+  signOutSupabase,
+  pushStoreToSupabase,
+  pullStoreFromSupabase,
+  flushSyncQueueToSupabase,
+} from '../utils/supabaseClient';
 import {
   enqueueSyncOperation,
   getPendingSyncQueue,
@@ -1681,6 +1687,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setCachedOfflineUser(profile);
       setHasOfflinePin(hasOfflineUnlockPin(profile.uid));
       setIsSessionLockedOffline(false);
+      // If Supabase is configured & online, establish authenticated Supabase session for RLS sync
+      if (isSupabaseConfigured() && typeof navigator !== 'undefined' && navigator.onLine) {
+        await signInSupabaseEmail(email, password).catch(() => {});
+      }
       return { success: true };
     } catch (err: any) {
       const msg = err?.message || 'Sign in failed.';
@@ -1771,6 +1781,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const logout = useCallback(async () => {
     unlockedViaOfflineRef.current = false;
     setAuthTimedOutOffline(false);
+    await signOutSupabase();
     signOutLocalSession();
     setCurrentUser(null);
     setCachedOfflineUser(null);
@@ -2099,58 +2110,302 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [products, customers, suppliers, invoices, purchases, stockMovements, payments, expenses, categories, units, settings]);
 
-  // Cloud sync disabled (local-only SQLite mode)
+  // Flush persistent SQLite sync_queue cleanly to Supabase when configured
   const flushPendingQueue = useCallback(async (): Promise<boolean> => {
+    if (!isSupabaseConfigured() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      return false;
+    }
     const queue = getPendingSyncQueue();
     if (queue.length === 0) return true;
-    await flushLocalSyncQueueStub(queue);
+
+    const res = await flushSyncQueueToSupabase(queue);
+    if (res.success && res.processedIds.length > 0) {
+      removeSyncQueueItems(res.processedIds);
+      refreshSqliteDiagnostics();
+      return true;
+    }
+    if (!res.success && res.error) {
+      markSyncQueueAttemptError(
+        queue.map((q) => q.op_id),
+        res.error
+      );
+      refreshSqliteDiagnostics();
+    }
     return false;
-  }, []);
+  }, [refreshSqliteDiagnostics]);
 
   const syncToFirebase = useCallback(async (): Promise<boolean> => {
-    await flushPendingQueue();
-    await pushStoreLocalStub({
-      ...latestStoreRef.current,
-      deletedRefs: getQueuedCloudDeletions(),
-    });
-    setFirebaseSyncStatus('disconnected');
-    setSyncStatus('pending');
-    return false;
-  }, [flushPendingQueue]);
+    if (!isSupabaseConfigured() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      setFirebaseSyncStatus('disconnected');
+      setPendingCloudSync(true);
+      return false;
+    }
+    setFirebaseSyncStatus('syncing');
+    setSyncStatus('syncing');
+    try {
+      await flushPendingQueue();
+      const snapshot = latestStoreRef.current;
+      const res = await pushStoreToSupabase({
+        ...snapshot,
+        deletedRefs: getQueuedCloudDeletions(),
+      });
+      if (res.success) {
+        const remainingQueue = getPendingSyncQueue();
+        if (remainingQueue.length > 0) {
+          removeSyncQueueItems(remainingQueue.map((q) => q.op_id));
+        }
+        setPendingCloudSync(false);
+        clearQueuedCloudDeletions();
+        setSyncStatus('synced');
+        setFirebaseSyncStatus('synced');
+        setLastFirebaseSync(res.syncedAt);
+        localStorage.setItem('bm_last_fb_sync', res.syncedAt);
+        refreshSqliteDiagnostics();
+        return true;
+      }
+      setFirebaseSyncStatus('error');
+      setSyncStatus('pending');
+      return false;
+    } catch {
+      setFirebaseSyncStatus('error');
+      setSyncStatus('pending');
+      return false;
+    }
+  }, [flushPendingQueue, refreshSqliteDiagnostics]);
 
   const syncFromFirebase = useCallback(async (): Promise<boolean> => {
-    await pullStoreLocalStub();
-    setFirebaseSyncStatus('disconnected');
-    return false;
-  }, []);
+    if (!isSupabaseConfigured() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      setFirebaseSyncStatus('disconnected');
+      return false;
+    }
+    setFirebaseSyncStatus('syncing');
+    try {
+      const res = await pullStoreFromSupabase();
+      if (res.success && res.data) {
+        const cloud = res.data;
+        const localAlreadyHasUserEdits = hasRealUserData();
+        const deletedQueue = getQueuedCloudDeletions();
+        const detectedConflicts: ConflictRecord[] = [];
 
-  // Local backup status refresh (no remote cloud sync)
+        const mergeList = <
+          T extends {
+            id: string;
+            version?: number;
+            updated_at?: string;
+            created_at?: string;
+            date?: string;
+            timestamp?: string;
+          }
+        >(
+          localItems: T[],
+          cloudItems: T[] | undefined,
+          collectionName: string
+        ): T[] | null => {
+          if (!cloudItems || cloudItems.length === 0) return null;
+          const deletedSet = new Set(
+            deletedQueue.filter((d) => d.collection === collectionName).map((d) => d.id)
+          );
+          const filteredCloud = cloudItems.filter((item) => !deletedSet.has(item.id));
+          if (!localAlreadyHasUserEdits) return filteredCloud;
+          const byId = new Map<string, T>();
+          filteredCloud.forEach((item) => byId.set(item.id, item));
+          localItems.forEach((localItem) => {
+            const existing = byId.get(localItem.id);
+            if (!existing) {
+              byId.set(localItem.id, localItem);
+            } else {
+              const { chosen, conflict } = resolveRecordConflict(collectionName, localItem, existing);
+              byId.set(localItem.id, chosen);
+              if (conflict) detectedConflicts.push(conflict);
+            }
+          });
+          return Array.from(byId.values());
+        };
+
+        const snap = latestStoreRef.current;
+        let restoredAny = false;
+
+        const nextProducts = mergeList(snap.products, cloud.products, 'products');
+        if (nextProducts) {
+          setProducts(nextProducts);
+          setLocal(STORAGE_KEYS.PRODUCTS, nextProducts);
+          restoredAny = true;
+        }
+        const nextCustomers = mergeList(snap.customers, cloud.customers, 'customers');
+        if (nextCustomers) {
+          setCustomers(nextCustomers);
+          setLocal(STORAGE_KEYS.CUSTOMERS, nextCustomers);
+          restoredAny = true;
+        }
+        const nextSuppliers = mergeList(snap.suppliers, cloud.suppliers, 'suppliers');
+        if (nextSuppliers) {
+          setSuppliers(nextSuppliers);
+          setLocal(STORAGE_KEYS.SUPPLIERS, nextSuppliers);
+          restoredAny = true;
+        }
+        const nextInvoices = mergeList(snap.invoices, cloud.invoices, 'invoices');
+        if (nextInvoices) {
+          setInvoices(nextInvoices);
+          setLocal(STORAGE_KEYS.INVOICES, nextInvoices);
+          restoredAny = true;
+        }
+        const nextPurchases = mergeList(snap.purchases, cloud.purchases, 'purchases');
+        if (nextPurchases) {
+          setPurchases(nextPurchases);
+          setLocal(STORAGE_KEYS.PURCHASES, nextPurchases);
+          restoredAny = true;
+        }
+        const nextMovements = mergeList(snap.stockMovements, cloud.stockMovements, 'stock_movements');
+        if (nextMovements) {
+          setStockMovements(nextMovements);
+          setLocal(STORAGE_KEYS.STOCK_MOVEMENTS, nextMovements);
+          restoredAny = true;
+        }
+        const nextPayments = mergeList(snap.payments, cloud.payments, 'payments');
+        if (nextPayments) {
+          setPayments(nextPayments);
+          setLocal(STORAGE_KEYS.PAYMENTS, nextPayments);
+          restoredAny = true;
+        }
+        const nextExpenses = mergeList(snap.expenses, cloud.expenses, 'expenses');
+        if (nextExpenses) {
+          setExpenses(nextExpenses);
+          setLocal(STORAGE_KEYS.EXPENSES, nextExpenses);
+          restoredAny = true;
+        }
+        if (cloud.categories && cloud.categories.length > 0) {
+          const nextCategories = localAlreadyHasUserEdits
+            ? Array.from(new Set([...snap.categories, ...cloud.categories]))
+            : cloud.categories;
+          setCategories(nextCategories);
+          setLocal(STORAGE_KEYS.CATEGORIES, nextCategories);
+          restoredAny = true;
+        }
+        if (cloud.units && cloud.units.length > 0) {
+          const nextUnits = localAlreadyHasUserEdits
+            ? Array.from(new Set([...snap.units, ...cloud.units]))
+            : cloud.units;
+          setUnits(nextUnits);
+          setLocal(STORAGE_KEYS.UNITS, nextUnits);
+          restoredAny = true;
+        }
+        if (cloud.settings && !localAlreadyHasUserEdits) {
+          setSettings(cloud.settings);
+          setLocal(STORAGE_KEYS.SETTINGS, cloud.settings);
+          restoredAny = true;
+        }
+
+        if (detectedConflicts.length > 0) {
+          recordConflictsToSqlite(detectedConflicts);
+        }
+        if (restoredAny) {
+          markUserHasRealData();
+        }
+        setFirebaseSyncStatus('synced');
+        const now = new Date().toISOString();
+        setLastFirebaseSync(now);
+        localStorage.setItem('bm_last_fb_sync', now);
+        refreshSqliteDiagnostics();
+        return true;
+      }
+      setFirebaseSyncStatus('error');
+      return false;
+    } catch {
+      setFirebaseSyncStatus('error');
+      return false;
+    }
+  }, [refreshSqliteDiagnostics]);
+
+  // Real Bi-Directional Sync with Supabase (falls back cleanly to Local SQLite checkpoint when unconfigured or offline)
   const triggerSyncNow = useCallback(async () => {
     const nowIso = new Date().toISOString();
     scheduleSqlitePersist(true);
     const snap = latestStoreRef.current;
+
+    if (!isSupabaseConfigured() || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      const newLog: SyncLog = {
+        id: `sync_${Date.now()}`,
+        timestamp: nowIso,
+        action: 'Local SQLite Checkpoint',
+        status: 'synced',
+        details: `All ${snap.products.length} products, ${snap.invoices.length} invoices & ${snap.customers.length} customers saved locally in SQLite.`,
+      };
+      const updatedLogs = [newLog, ...syncLogs].slice(0, 30);
+      setSyncLogs(updatedLogs);
+      setLocal(STORAGE_KEYS.SYNC_LOGS, updatedLogs);
+      setSettings((prev) => {
+        const updated = { ...prev, last_sync_time: nowIso };
+        setLocal(STORAGE_KEYS.SETTINGS, updated);
+        return updated;
+      });
+      setLastFirebaseSync(nowIso);
+      localStorage.setItem('bm_last_fb_sync', nowIso);
+      setPendingCloudSync(false);
+      setSyncStatus('synced');
+      setFirebaseSyncStatus('disconnected');
+      refreshSqliteDiagnostics();
+      return;
+    }
+
+    setSyncStatus('syncing');
+    const pushed = await syncToFirebase();
+    const pulled = await syncFromFirebase();
     const newLog: SyncLog = {
       id: `sync_${Date.now()}`,
       timestamp: nowIso,
-      action: 'Local SQLite Checkpoint',
-      status: 'synced',
-      details: `All ${snap.products.length} products, ${snap.invoices.length} invoices & ${snap.customers.length} customers saved locally in SQLite (no cloud project connected).`,
+      action: 'Supabase Push & Pull Sync',
+      status: pushed && pulled ? 'synced' : 'failed',
+      details:
+        pushed && pulled
+          ? `Synced ${snap.products.length} products, ${snap.invoices.length} invoices & ${snap.customers.length} customers with Supabase.`
+          : 'Supabase sync incomplete (verify env vars and Auth session). Local SQLite data is safe.',
     };
     const updatedLogs = [newLog, ...syncLogs].slice(0, 30);
     setSyncLogs(updatedLogs);
     setLocal(STORAGE_KEYS.SYNC_LOGS, updatedLogs);
-    setSettings((prev) => {
-      const updated = { ...prev, last_sync_time: nowIso };
-      setLocal(STORAGE_KEYS.SETTINGS, updated);
-      return updated;
-    });
-    setLastFirebaseSync(nowIso);
-    localStorage.setItem('bm_last_fb_sync', nowIso);
-    setPendingCloudSync(false);
-    setSyncStatus('synced');
-    setFirebaseSyncStatus('disconnected');
-    refreshSqliteDiagnostics();
-  }, [syncLogs, refreshSqliteDiagnostics]);
+    if (pushed && pulled) {
+      setSettings((prev) => {
+        const updated = { ...prev, last_sync_time: nowIso };
+        setLocal(STORAGE_KEYS.SETTINGS, updated);
+        return updated;
+      });
+      setSyncStatus('synced');
+    } else {
+      setSyncStatus('pending');
+    }
+  }, [syncLogs, syncToFirebase, syncFromFirebase, refreshSqliteDiagnostics]);
+
+  // Auto-sync queued changes to Supabase when configured, online & enabled
+  const hasMountedSupabaseRef = useRef(false);
+  useEffect(() => {
+    if (!hasMountedSupabaseRef.current) {
+      hasMountedSupabaseRef.current = true;
+      return;
+    }
+    if (!isSupabaseConfigured() || !currentUser || !autoFirebaseSync || !isOnline) return;
+    if (!hasPendingCloudSync() && getPendingSyncQueue().length === 0) return;
+
+    const timer = setTimeout(() => {
+      syncToFirebase();
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [
+    currentUser,
+    autoFirebaseSync,
+    isOnline,
+    products,
+    customers,
+    suppliers,
+    invoices,
+    purchases,
+    stockMovements,
+    payments,
+    expenses,
+    categories,
+    units,
+    settings,
+    syncToFirebase,
+  ]);
 
   // Rolling Auto-Backup scheduler inside SQLite (startup check + every 10 minutes)
   useEffect(() => {

@@ -36,6 +36,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { DEFAULT_TEXT_SIZES } from '../../utils/db';
+import { isSupabaseConfigured } from '../../utils/supabaseClient';
 import { DisplayTextSizes } from '../../types';
 
 export const SettingsView: React.FC = () => {
@@ -285,28 +286,54 @@ export const SettingsView: React.FC = () => {
   const [editingUnit, setEditingUnit] = useState<string | null>(null);
   const [editingUnitValue, setEditingUnitValue] = useState('');
 
+  const supabaseReady = isSupabaseConfigured();
+
   const handleSyncFirebase = async () => {
     if (!canManageCloudSync) return;
     setIsFirebaseSyncing(true);
     setFirebaseMsg(null);
-    await syncToFirebase();
+    const ok = await syncToFirebase();
     setIsFirebaseSyncing(false);
-    setFirebaseMsg({
-      text: 'Cloud sync is disabled (no Firebase project connected). All data is safely stored locally in SQLite.',
-      type: 'error',
-    });
+    if (!supabaseReady) {
+      setFirebaseMsg({
+        text: 'Supabase is not configured yet. Set VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY environment variables.',
+        type: 'error',
+      });
+    } else if (ok) {
+      setFirebaseMsg({
+        text: 'All local products, units, categories, invoices & dues synced to Supabase PostgreSQL!',
+        type: 'success',
+      });
+    } else {
+      setFirebaseMsg({
+        text: 'Push failed. Confirm you are online and signed in with a Supabase Auth account (RLS enabled).',
+        type: 'error',
+      });
+    }
   };
 
   const handlePullFirebase = async () => {
     if (!canManageCloudSync) return;
     setIsFirebaseSyncing(true);
     setFirebaseMsg(null);
-    await syncFromFirebase();
+    const ok = await syncFromFirebase();
     setIsFirebaseSyncing(false);
-    setFirebaseMsg({
-      text: 'Cloud pull is disabled (no Firebase project connected). Use JSON or SQLite Backup below to restore data.',
-      type: 'error',
-    });
+    if (!supabaseReady) {
+      setFirebaseMsg({
+        text: 'Supabase is not configured yet. Use JSON or SQLite Backup below to restore data.',
+        type: 'error',
+      });
+    } else if (ok) {
+      setFirebaseMsg({
+        text: 'Supabase data pulled and merged cleanly into local SQLite!',
+        type: 'success',
+      });
+    } else {
+      setFirebaseMsg({
+        text: 'Pull failed. Confirm you are online and signed in with a Supabase Auth account.',
+        type: 'error',
+      });
+    }
   };
 
   const handleAddSettingsCategory = (e?: React.FormEvent) => {
@@ -673,7 +700,7 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
 
-        {/* Section D: Local Storage & Backup Status */}
+        {/* Section D: Supabase Cloud Sync & Local SQLite Storage */}
         <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
             <div className="flex items-center gap-2.5">
@@ -681,15 +708,45 @@ export const SettingsView: React.FC = () => {
                 <Database className="w-4 h-4" />
               </div>
               <div>
-                <h3 className="font-bold text-sm text-white">Local Storage Engine</h3>
+                <h3 className="font-bold text-sm text-white">
+                  {supabaseReady ? 'Supabase Cloud Sync' : 'Local Storage Engine'}
+                </h3>
                 <p className="text-[11px] text-slate-400">
-                  Offline-First SQLite · No cloud project connected
+                  {supabaseReady
+                    ? 'Offline-First SQLite ↔ Supabase PostgreSQL'
+                    : 'Offline-First SQLite · Configure VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY'}
                 </p>
               </div>
             </div>
-            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold border flex items-center gap-1.5 bg-emerald-500/20 text-emerald-300 border-emerald-500/30">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              Local SQLite Active
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold border flex items-center gap-1.5 ${
+                !supabaseReady
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                  : !isOnline || firebaseSyncStatus === 'disconnected'
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                  : firebaseSyncStatus === 'error'
+                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/30'
+                  : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  !supabaseReady
+                    ? 'bg-emerald-400'
+                    : !isOnline
+                    ? 'bg-amber-400'
+                    : firebaseSyncStatus === 'error'
+                    ? 'bg-rose-400'
+                    : 'bg-emerald-400 animate-pulse'
+                }`}
+              />
+              {!supabaseReady
+                ? 'Local SQLite Active'
+                : !isOnline
+                ? 'Offline (Local SQLite)'
+                : syncStatus === 'syncing' || firebaseSyncStatus === 'syncing' || isFirebaseSyncing
+                ? 'Syncing...'
+                : 'Supabase Ready'}
             </span>
           </div>
 

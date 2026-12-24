@@ -271,7 +271,7 @@ export async function initSqliteDatabase(): Promise<boolean> {
   initPromise = (async () => {
     try {
       SQL = await initSqlJs({
-        locateFile: () => '/sql-wasm.wasm',
+        locateFile: () => `${import.meta.env.BASE_URL}sql-wasm.wasm`,
       });
       const existingBytes = await loadDbBytesFromIdb();
       if (existingBytes && existingBytes.byteLength > 0) {
