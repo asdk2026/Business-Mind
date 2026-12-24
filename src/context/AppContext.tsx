@@ -47,9 +47,6 @@ import {
   getLocalUsersList,
   upsertSyncedLocalUser,
   signOutLocalSession,
-  createLocalStaffUser,
-  updateLocalStaffUser,
-  deleteLocalStaffUser,
   getAnyCachedAuthUser,
   setCachedAuthUser,
   resolveRecordConflict,
@@ -62,6 +59,12 @@ import {
   pushStoreToSupabase,
   pullStoreFromSupabase,
   flushSyncQueueToSupabase,
+  fetchAppUsersFromSupabase,
+  fetchMyAppUserProfileFromSupabase,
+  upsertAppUserInSupabase,
+  updateAppUserInSupabase,
+  deleteAppUserFromSupabase,
+  signUpSupabaseStaffAuth,
 } from '../utils/supabaseClient';
 import {
   enqueueSyncOperation,
@@ -168,12 +171,13 @@ interface AppContextType {
     phone?: string;
     role: FirebaseUserRole;
     permissions: UserPermissions;
-  }) => Promise<{ success: boolean; error?: string }>;
+  }) => Promise<{ success: boolean; error?: string; note?: string }>;
   updateStaffUser: (
     uid: string,
     updates: Partial<Pick<UserAccount, 'name' | 'phone' | 'role' | 'isActive' | 'permissions'>>
   ) => Promise<{ success: boolean; error?: string }>;
   deleteStaffUser: (uid: string) => Promise<{ success: boolean; error?: string }>;
+  refreshUsers: () => Promise<{ success: boolean; error?: string }>;
   showLoginModal: boolean;
   setShowLoginModal: (show: boolean) => void;
 
@@ -275,10 +279,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       .then(async (sessionUser) => {
         if (!active) return;
         if (sessionUser) {
-          const profile = await upsertSyncedLocalUser(sessionUser.email, sessionUser.id);
+          const remoteProf = await fetchMyAppUserProfileFromSupabase(
+            sessionUser.email,
+            sessionUser.id
+          );
           if (!active) return;
-          setCurrentUser(profile);
-          setUsers(getLocalUsersList());
+          if (remoteProf.success && remoteProf.user) {
+            if (!remoteProf.user.isActive) {
+              await signOutSupabase();
+              setCurrentUser(null);
+              setAuthError('Your account has been suspended by Admin.');
+              return;
+            }
+            setCachedAuthUser(remoteProf.user);
+            setCurrentUser(remoteProf.user);
+          } else {
+            const profile = await upsertSyncedLocalUser(sessionUser.email, sessionUser.id);
+            if (!active) return;
+            setCurrentUser(profile);
+          }
+          const listRes = await fetchAppUsersFromSupabase();
+          if (active && listRes.success && listRes.users.length > 0) {
+            setUsers(listRes.users);
+            setLocal(STORAGE_KEYS.CACHED_USERS_LIST, listRes.users);
+          } else if (active) {
+            setUsers(getLocalUsersList());
+          }
         } else {
           setCurrentUser(null);
         }
@@ -1701,12 +1727,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setAuthError(msg);
         return { success: false, error: msg };
       }
-      const profile = await upsertSyncedLocalUser(
+      const remoteProf = await fetchMyAppUserProfileFromSupabase(
         supaRes.email || email,
         supaRes.userId
       );
-      setCurrentUser(profile);
-      setUsers(getLocalUsersList());
+      if (remoteProf.success && remoteProf.user) {
+        if (!remoteProf.user.isActive) {
+          await signOutSupabase();
+          const msg = 'Your account has been suspended by Admin.';
+          setAuthError(msg);
+          return { success: false, error: msg };
+        }
+        setCachedAuthUser(remoteProf.user);
+        setCurrentUser(remoteProf.user);
+      } else {
+        const profile = await upsertSyncedLocalUser(
+          supaRes.email || email,
+          supaRes.userId
+        );
+        setCurrentUser(profile);
+      }
+      const listRes = await fetchAppUsersFromSupabase();
+      if (listRes.success && listRes.users.length > 0) {
+        setUsers(listRes.users);
+        setLocal(STORAGE_KEYS.CACHED_USERS_LIST, listRes.users);
+      } else {
+        setUsers(getLocalUsersList());
+      }
       return { success: true };
     } catch (err: any) {
       const msg = err?.message || 'Sign in failed.';
@@ -1723,6 +1770,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveModule('home');
   }, []);
 
+  const refreshUsers = useCallback(async (): Promise<{ success: boolean; error?: string }> => {
+    if (!isSupabaseConfigured()) {
+      setUsers(getLocalUsersList());
+      return { success: false, error: 'Supabase is not configured yet.' };
+    }
+    const res = await fetchAppUsersFromSupabase();
+    if (res.success) {
+      setUsers(res.users);
+      setLocal(STORAGE_KEYS.CACHED_USERS_LIST, res.users);
+      if (currentUser) {
+        const updatedSelf = res.users.find(
+          (u) => u.email.toLowerCase() === currentUser.email.toLowerCase()
+        );
+        if (updatedSelf) {
+          setCurrentUser(updatedSelf);
+          setCachedAuthUser(updatedSelf);
+        }
+      }
+      return { success: true };
+    }
+    return { success: false, error: res.error || 'Failed to load users from Supabase.' };
+  }, [currentUser]);
+
   const createStaffUser = useCallback(
     async (params: {
       name: string;
@@ -1731,22 +1801,65 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       phone?: string;
       role: FirebaseUserRole;
       permissions: UserPermissions;
-    }) => {
+    }): Promise<{ success: boolean; error?: string; note?: string }> => {
       if (!currentUser || currentUser.role !== 'admin') {
         return { success: false, error: 'Unauthorized: Only Admin can create accounts.' };
       }
+      if (!isSupabaseConfigured()) {
+        return {
+          success: false,
+          error: 'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+        };
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return {
+          success: false,
+          error: 'Internet connection is required to create accounts in Supabase.',
+        };
+      }
       try {
-        await createLocalStaffUser({
-          ...params,
-          adminUid: currentUser.uid,
-        });
-        setUsers(getLocalUsersList());
-        return { success: true };
+        const authRes = await signUpSupabaseStaffAuth(
+          params.email,
+          params.password,
+          params.name
+        );
+        if (!authRes.success) {
+          return { success: false, error: authRes.error || 'Failed to create Supabase Auth user.' };
+        }
+        const nowIso = new Date().toISOString();
+        const newProfile: UserAccount = {
+          uid:
+            authRes.userId ||
+            `supa_user_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          email: params.email.trim().toLowerCase(),
+          name: params.name.trim(),
+          phone: params.phone?.trim() || undefined,
+          role: params.role,
+          isActive: true,
+          permissions: params.permissions,
+          created_by: currentUser.uid,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+        const saveRes = await upsertAppUserInSupabase(newProfile);
+        if (!saveRes.success) {
+          return {
+            success: false,
+            error: saveRes.error || 'Failed to save user profile in Supabase app_users table.',
+          };
+        }
+        await refreshUsers();
+        const note = authRes.alreadyExists
+          ? 'User already existed in Supabase Auth; profile & permissions updated.'
+          : authRes.needsConfirm
+          ? 'Account created in Supabase Auth. Ask user to confirm their email (or confirm in Supabase Dashboard).'
+          : undefined;
+        return { success: true, note };
       } catch (err: any) {
-        return { success: false, error: err?.message || 'Failed to create account.' };
+        return { success: false, error: err?.message || 'Failed to create account in Supabase.' };
       }
     },
-    [currentUser]
+    [currentUser, refreshUsers]
   );
 
   const updateStaffUser = useCallback(
@@ -1757,20 +1870,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!currentUser || currentUser.role !== 'admin') {
         return { success: false, error: 'Unauthorized: Only Admin can update access controls.' };
       }
+      if (!isSupabaseConfigured()) {
+        return {
+          success: false,
+          error: 'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+        };
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return {
+          success: false,
+          error: 'Internet connection is required to update users in Supabase.',
+        };
+      }
       try {
-        const updatedList = await updateLocalStaffUser(uid, updates);
-        setUsers(updatedList);
-        const updatedSelf = updatedList.find((u) => u.uid === currentUser.uid);
-        if (updatedSelf) {
-          setCurrentUser(updatedSelf);
-          setCachedAuthUser(updatedSelf);
+        const res = await updateAppUserInSupabase(uid, updates);
+        if (!res.success) {
+          return { success: false, error: res.error || 'Failed to update user in Supabase.' };
         }
+        await refreshUsers();
         return { success: true };
       } catch (err: any) {
-        return { success: false, error: err?.message || 'Failed to update account.' };
+        return { success: false, error: err?.message || 'Failed to update account in Supabase.' };
       }
     },
-    [currentUser]
+    [currentUser, refreshUsers]
   );
 
   const deleteStaffUser = useCallback(
@@ -1781,15 +1904,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (uid === currentUser.uid) {
         return { success: false, error: 'You cannot delete your own active Admin account.' };
       }
+      if (!isSupabaseConfigured()) {
+        return {
+          success: false,
+          error: 'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.',
+        };
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return {
+          success: false,
+          error: 'Internet connection is required to delete users in Supabase.',
+        };
+      }
       try {
-        const updatedList = await deleteLocalStaffUser(uid);
-        setUsers(updatedList);
+        const res = await deleteAppUserFromSupabase(uid);
+        if (!res.success) {
+          return { success: false, error: res.error || 'Failed to remove user from Supabase.' };
+        }
+        await refreshUsers();
         return { success: true };
       } catch (err: any) {
-        return { success: false, error: err?.message || 'Failed to delete user.' };
+        return { success: false, error: err?.message || 'Failed to delete user from Supabase.' };
       }
     },
-    [currentUser]
+    [currentUser, refreshUsers]
   );
 
   const addCategory = useCallback(
@@ -2431,6 +2569,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       createStaffUser,
       updateStaffUser,
       deleteStaffUser,
+      refreshUsers,
       showLoginModal,
       setShowLoginModal,
       categories,
@@ -2510,6 +2649,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       createStaffUser,
       updateStaffUser,
       deleteStaffUser,
+      refreshUsers,
       showLoginModal,
       setShowLoginModal,
       categories,

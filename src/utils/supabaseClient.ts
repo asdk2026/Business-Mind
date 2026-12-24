@@ -10,8 +10,12 @@ import {
   Expense,
   BusinessSettings,
   SyncQueueItem,
+  UserAccount,
+  FirebaseUserRole,
+  UserPermissions,
 } from '../types';
 import { QueuedCloudDeletion } from './db';
+import { ADMIN_PERMISSIONS, normalizePermissions, ROOT_ADMIN_EMAIL } from './permissions';
 
 const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL || '').trim();
 const SUPABASE_ANON_KEY = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
@@ -678,4 +682,280 @@ export async function flushSyncQueueToSupabase(
   }
 
   return { success: true, processedIds };
+}
+
+// ============================================================================
+// Supabase Admin & Access Control (app_users table + non-destructive signUp)
+// ============================================================================
+
+function mapRowToUserAccount(row: Record<string, any>): UserAccount {
+  const role: FirebaseUserRole =
+    row.role === 'admin' || row.role === 'manager' || row.role === 'user'
+      ? row.role
+      : 'user';
+  return {
+    uid: String(row.id),
+    email: String(row.email || '').trim().toLowerCase(),
+    name: String(row.name || row.email || 'User'),
+    phone: row.phone ? String(row.phone) : undefined,
+    role,
+    isActive: row.is_active !== false,
+    permissions: normalizePermissions(role, row.permissions as UserPermissions),
+    created_by: row.created_by ? String(row.created_by) : undefined,
+    created_at: String(row.created_at || new Date().toISOString()),
+    updated_at: String(row.updated_at || new Date().toISOString()),
+    last_login: row.last_login ? String(row.last_login) : undefined,
+  };
+}
+
+function mapUserAccountToRow(user: UserAccount) {
+  const nowIso = new Date().toISOString();
+  return {
+    id: user.uid,
+    email: user.email.trim().toLowerCase(),
+    name: user.name.trim(),
+    phone: user.phone?.trim() || null,
+    role: user.role,
+    is_active: Boolean(user.isActive),
+    permissions: normalizePermissions(user.role, user.permissions),
+    created_by: user.created_by || null,
+    created_at: user.created_at || nowIso,
+    updated_at: nowIso,
+    last_login: user.last_login || null,
+  };
+}
+
+export async function fetchAppUsersFromSupabase(): Promise<{
+  success: boolean;
+  users: UserAccount[];
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, users: [], error: 'Supabase is not configured.' };
+  }
+  const authenticated = await hasActiveSupabaseSession();
+  if (!authenticated) {
+    return { success: false, users: [], error: 'Sign in with Supabase Auth first.' };
+  }
+  try {
+    const { data, error } = await client
+      .from('app_users')
+      .select('*')
+      .order('created_at', { ascending: true });
+    if (error) {
+      return { success: false, users: [], error: error.message };
+    }
+    return {
+      success: true,
+      users: (data || []).map((row) => mapRowToUserAccount(row)),
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      users: [],
+      error: err?.message || 'Failed to load users from Supabase.',
+    };
+  }
+}
+
+export async function fetchMyAppUserProfileFromSupabase(
+  email: string,
+  authUid?: string
+): Promise<{
+  success: boolean;
+  user?: UserAccount;
+  notFound?: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, error: 'Supabase is not configured.' };
+  }
+  const normalizedEmail = email.trim().toLowerCase();
+  try {
+    const { data, error } = await client
+      .from('app_users')
+      .select('*')
+      .eq('email', normalizedEmail)
+      .maybeSingle();
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    if (!data) {
+      // Auto-bootstrap root admin profile on first sign-in if missing
+      if (normalizedEmail === ROOT_ADMIN_EMAIL.toLowerCase()) {
+        const nowIso = new Date().toISOString();
+        const rootProfile: UserAccount = {
+          uid: authUid || 'supabase_root_admin',
+          email: normalizedEmail,
+          name: 'Admin',
+          role: 'admin',
+          isActive: true,
+          permissions: structuredClone(ADMIN_PERMISSIONS),
+          created_at: nowIso,
+          updated_at: nowIso,
+          last_login: nowIso,
+        };
+        await client.from('app_users').upsert(mapUserAccountToRow(rootProfile), { onConflict: 'email' });
+        return { success: true, user: rootProfile };
+      }
+      return { success: true, notFound: true };
+    }
+    const mapped = mapRowToUserAccount(data);
+    // Update last_login best-effort
+    client
+      .from('app_users')
+      .update({ last_login: new Date().toISOString() })
+      .eq('id', mapped.uid)
+      .then(() => {});
+    return { success: true, user: mapped };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to fetch user profile from Supabase.',
+    };
+  }
+}
+
+export async function upsertAppUserInSupabase(user: UserAccount): Promise<{
+  success: boolean;
+  user?: UserAccount;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, error: 'Supabase is not configured.' };
+  }
+  try {
+    const row = mapUserAccountToRow(user);
+    const { data, error } = await client
+      .from('app_users')
+      .upsert(row, { onConflict: 'email' })
+      .select('*')
+      .single();
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return { success: true, user: mapRowToUserAccount(data) };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to save user in Supabase.',
+    };
+  }
+}
+
+export async function updateAppUserInSupabase(
+  uid: string,
+  updates: Partial<Pick<UserAccount, 'name' | 'phone' | 'role' | 'isActive' | 'permissions'>>
+): Promise<{
+  success: boolean;
+  user?: UserAccount;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, error: 'Supabase is not configured.' };
+  }
+  try {
+    const patch: Record<string, any> = {
+      updated_at: new Date().toISOString(),
+    };
+    if (updates.name !== undefined) patch.name = updates.name.trim();
+    if (updates.phone !== undefined) patch.phone = updates.phone.trim() || null;
+    if (updates.role !== undefined) patch.role = updates.role;
+    if (updates.isActive !== undefined) patch.is_active = Boolean(updates.isActive);
+    if (updates.permissions !== undefined && updates.role !== undefined) {
+      patch.permissions = normalizePermissions(updates.role, updates.permissions);
+    } else if (updates.permissions !== undefined) {
+      patch.permissions = updates.permissions;
+    }
+
+    const { data, error } = await client
+      .from('app_users')
+      .update(patch)
+      .eq('id', uid)
+      .select('*')
+      .single();
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return { success: true, user: mapRowToUserAccount(data) };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to update user in Supabase.',
+    };
+  }
+}
+
+export async function deleteAppUserFromSupabase(uid: string): Promise<{
+  success: boolean;
+  error?: string;
+}> {
+  const client = getSupabaseClient();
+  if (!client) {
+    return { success: false, error: 'Supabase is not configured.' };
+  }
+  try {
+    const { error } = await client.from('app_users').delete().eq('id', uid);
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to delete user from Supabase.',
+    };
+  }
+}
+
+/**
+ * Creates a Supabase Auth user via a temporary non-persisting client
+ * so the currently logged-in Admin session is never replaced.
+ */
+export async function signUpSupabaseStaffAuth(
+  email: string,
+  password: string,
+  name: string
+): Promise<{ success: boolean; userId?: string; alreadyExists?: boolean; needsConfirm?: boolean; error?: string }> {
+  if (!isSupabaseConfigured()) {
+    return { success: false, error: 'Supabase is not configured.' };
+  }
+  try {
+    const tempClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+        storageKey: 'bm_temp_staff_signup',
+      },
+    });
+    const { data, error } = await tempClient.auth.signUp({
+      email: email.trim().toLowerCase(),
+      password,
+      options: {
+        data: { name: name.trim() },
+      },
+    });
+    if (error) {
+      const msg = error.message || '';
+      if (msg.toLowerCase().includes('already registered')) {
+        return { success: true, alreadyExists: true };
+      }
+      return { success: false, error: msg };
+    }
+    return {
+      success: true,
+      userId: data.user?.id,
+      needsConfirm: Boolean(data.user && !data.session),
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      error: err?.message || 'Failed to register staff account in Supabase Auth.',
+    };
+  }
 }

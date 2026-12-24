@@ -1556,12 +1556,12 @@ export const SettingsView: React.FC = () => {
           </div>
         </div>
 
-        {/* Section I: Local Admin System & Staff Access Control */}
+        {/* Section I: Supabase Admin & Staff Access Control */}
         <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
             <div className="flex items-center gap-2">
               <Shield className="w-4 h-4 text-emerald-400" />
-              <h3 className="font-bold text-sm text-white">Local Admin System & Staff Access</h3>
+              <h3 className="font-bold text-sm text-white">Supabase Admin & Staff Access</h3>
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -1569,7 +1569,7 @@ export const SettingsView: React.FC = () => {
                 onClick={() => setShowLoginModal(true)}
                 className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-750 text-slate-200 border border-slate-700 transition-colors"
               >
-                View My Permissions & PIN
+                View My Permissions
               </button>
               {isAdmin && (
                 <button
@@ -1603,9 +1603,21 @@ export const SettingsView: React.FC = () => {
                 </div>
               </div>
 
-              <span className="px-2.5 py-1 rounded-lg text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 flex items-center gap-1 self-start sm:self-center">
+              <span
+                className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold flex items-center gap-1 self-start sm:self-center ${
+                  supabaseUserEmail
+                    ? 'bg-emerald-500/20 text-emerald-400'
+                    : 'bg-amber-500/20 text-amber-300'
+                }`}
+              >
                 <ShieldCheck className="w-3.5 h-3.5" />
-                <span>Local Account Active</span>
+                <span>
+                  {supabaseUserEmail
+                    ? 'Supabase Account Active'
+                    : supabaseReady
+                    ? 'Cloud Sign-In Required'
+                    : 'Configure Supabase Keys'}
+                </span>
               </span>
             </div>
           )}

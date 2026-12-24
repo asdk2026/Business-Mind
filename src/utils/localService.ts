@@ -115,66 +115,6 @@ export async function upsertSyncedLocalUser(
   return profile;
 }
 
-export async function createLocalStaffUser(params: {
-  name: string;
-  email: string;
-  password: string;
-  phone?: string;
-  role: FirebaseUserRole;
-  permissions: UserPermissions;
-  adminUid: string;
-}): Promise<UserAccount> {
-  const normalizedEmail = params.email.trim().toLowerCase();
-  const users = getLocalUsersList();
-  if (users.some((u) => u.email.toLowerCase() === normalizedEmail)) {
-    throw new Error('An account with this email already exists on this device.');
-  }
-  const now = new Date().toISOString();
-  const newUser: UserAccount = {
-    uid: `local_user_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    email: normalizedEmail,
-    name: params.name.trim(),
-    phone: params.phone?.trim(),
-    role: params.role,
-    isActive: true,
-    permissions: normalizePermissions(params.role, params.permissions),
-    created_by: params.adminUid,
-    created_at: now,
-    updated_at: now,
-  };
-  const nextUsers = [...users, newUser];
-  setLocal(STORAGE_KEYS.CACHED_USERS_LIST, nextUsers);
-  return newUser;
-}
-
-export async function updateLocalStaffUser(
-  uid: string,
-  updates: Partial<Pick<UserAccount, 'name' | 'phone' | 'role' | 'isActive' | 'permissions'>>
-): Promise<UserAccount[]> {
-  const users = getLocalUsersList();
-  const now = new Date().toISOString();
-  const nextUsers = users.map((u) => {
-    if (u.uid !== uid) return u;
-    const nextRole = updates.role ?? u.role;
-    return {
-      ...u,
-      ...updates,
-      role: nextRole,
-      permissions: normalizePermissions(nextRole, updates.permissions ?? u.permissions),
-      updated_at: now,
-    };
-  });
-  setLocal(STORAGE_KEYS.CACHED_USERS_LIST, nextUsers);
-  return nextUsers;
-}
-
-export async function deleteLocalStaffUser(uid: string): Promise<UserAccount[]> {
-  const users = getLocalUsersList();
-  const nextUsers = users.filter((u) => u.uid !== uid);
-  setLocal(STORAGE_KEYS.CACHED_USERS_LIST, nextUsers);
-  return nextUsers;
-}
-
 export function signOutLocalSession(): void {
   // Keep cached auth user for offline PIN re-unlock? Clear active session flag only.
   setCachedAuthUser(null);

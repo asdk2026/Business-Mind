@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import {
   ShieldCheck,
   UserPlus,
@@ -18,6 +18,8 @@ import {
   UserCheck,
   UserX,
   RotateCcw,
+  RefreshCw,
+  Cloud,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import {
@@ -35,6 +37,8 @@ import {
   ROOT_ADMIN_EMAIL,
 } from '../../utils/permissions';
 
+import { isSupabaseConfigured } from '../../utils/supabaseClient';
+
 export const FirebaseAdminPanel: React.FC = () => {
   const {
     currentUser,
@@ -43,11 +47,33 @@ export const FirebaseAdminPanel: React.FC = () => {
     createStaffUser,
     updateStaffUser,
     deleteStaffUser,
+    refreshUsers,
   } = useApp();
 
+  const supabaseReady = isSupabaseConfigured();
+  const [syncingUsers, setSyncingUsers] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | FirebaseUserRole>('all');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const handleRefreshUsers = async (silent = false) => {
+    setSyncingUsers(true);
+    if (!silent) setFeedback(null);
+    const res = await refreshUsers();
+    setSyncingUsers(false);
+    if (!res.success && !silent) {
+      setFeedback({ type: 'error', text: res.error || 'Failed to sync users from Supabase.' });
+    } else if (res.success && !silent) {
+      setFeedback({ type: 'success', text: 'Synced staff & permissions from Supabase app_users.' });
+    }
+  };
+
+  useEffect(() => {
+    if (supabaseReady) {
+      handleRefreshUsers(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [supabaseReady]);
 
   // Create New Account Modal
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -139,12 +165,14 @@ export const FirebaseAdminPanel: React.FC = () => {
       setShowCreateModal(false);
       setFeedback({
         type: 'success',
-        text: `Local account created for ${newName.trim()} (${newRole.toUpperCase()})!`,
+        text: res.note
+          ? `${newName.trim()} (${newRole.toUpperCase()}) saved! ${res.note}`
+          : `Supabase account created for ${newName.trim()} (${newRole.toUpperCase()})!`,
       });
     } else {
       setFeedback({
         type: 'error',
-        text: res.error || 'Failed to create local user.',
+        text: res.error || 'Failed to create Supabase user.',
       });
     }
   };
@@ -391,23 +419,42 @@ export const FirebaseAdminPanel: React.FC = () => {
         <div>
           <h1 className="text-xl font-bold text-white flex items-center gap-2">
             <ShieldCheck className="w-6 h-6 text-emerald-400" />
-            <span>{isBn ? 'অ্যাডমিন ও অ্যাক্সেস কন্ট্রোল' : 'Local Admin & Access Control'}</span>
+            <span>{isBn ? 'Supabase অ্যাডমিন ও অ্যাক্সেস কন্ট্রোল' : 'Supabase Admin & Access Control'}</span>
           </h1>
-          <p className="text-xs text-slate-400 mt-0.5">
-            {isBn
-              ? 'শুধুমাত্র অ্যাডমিন নতুন Manager ও User অ্যাকাউন্ট খুলতে পারবেন এবং সবার পেজ ও ফিচার অ্যাক্সেস লোকালি নিয়ন্ত্রণ করতে পারবেন।'
-              : 'Create Manager & User accounts locally and control every module and action permission.'}
+          <p className="text-xs text-slate-400 mt-0.5 flex items-center gap-1.5">
+            <Cloud className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span>
+              {supabaseReady
+                ? isBn
+                  ? 'Supabase Auth এবং app_users টেবিল থেকে সবার রোল, স্ট্যাটাস ও পারমিশন নিয়ন্ত্রণ করুন।'
+                  : 'Manage Manager & User accounts, roles, and permissions directly in Supabase.'
+                : isBn
+                ? 'Supabase কনফিগার করা নেই (VITE_SUPABASE_URL ও VITE_SUPABASE_ANON_KEY সেট করুন)।'
+                : 'Configure VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY to sync access control with Supabase.'}
+            </span>
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-lg shadow-emerald-500/20 transition-all self-start sm:self-auto"
-        >
-          <UserPlus className="w-4 h-4" />
-          <span>{isBn ? '+ নতুন অ্যাকাউন্ট তৈরি করুন' : 'Create Manager / User Account'}</span>
-        </button>
+        <div className="flex items-center gap-2 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => handleRefreshUsers(false)}
+            disabled={syncingUsers}
+            className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 border border-slate-700 transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${syncingUsers ? 'animate-spin' : ''}`} />
+            <span>{isBn ? 'রিফ্রেশ' : 'Sync Users'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-lg shadow-emerald-500/20 transition-all"
+          >
+            <UserPlus className="w-4 h-4" />
+            <span>{isBn ? '+ নতুন অ্যাকাউন্ট তৈরি করুন' : 'Create Manager / User Account'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Feedback Banner */}
@@ -784,7 +831,7 @@ export const FirebaseAdminPanel: React.FC = () => {
                   className="px-5 py-2.5 rounded-xl font-bold bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 shadow-lg flex items-center gap-2"
                 >
                   <UserPlus className="w-4 h-4" />
-                  <span>{creating ? 'Creating Account...' : 'Create Local Account'}</span>
+                  <span>{creating ? 'Creating in Supabase...' : 'Create Supabase Account'}</span>
                 </button>
               </div>
             </form>
