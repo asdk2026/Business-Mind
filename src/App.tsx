@@ -28,7 +28,6 @@ function AppContent() {
   const {
     authLoading,
     currentUser,
-    isSessionLockedOffline,
     isAdmin,
     hasModuleAccess,
     hasActionPermission,
@@ -46,13 +45,13 @@ function AppContent() {
       <div className="min-h-screen w-screen bg-slate-950 text-slate-200 flex flex-col items-center justify-center gap-3">
         <Loader2 className="w-8 h-8 text-emerald-400 animate-spin" />
         <p className="text-xs text-slate-400 font-medium">
-          Loading local workspace...
+          Checking Supabase session...
         </p>
       </div>
     );
   }
 
-  if (!currentUser || isSessionLockedOffline) {
+  if (!currentUser) {
     return <FirebaseAuthGate />;
   }
 
@@ -152,7 +151,7 @@ function AppContent() {
         />
       )}
 
-      {/* Local Account & Access Summary Modal */}
+      {/* Account & Access Summary Modal */}
       <AdminLoginModal />
     </div>
   );

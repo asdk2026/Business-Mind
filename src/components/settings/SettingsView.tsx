@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Settings,
   Building,
@@ -36,7 +36,13 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { DEFAULT_TEXT_SIZES } from '../../utils/db';
-import { isSupabaseConfigured } from '../../utils/supabaseClient';
+import {
+  isSupabaseConfigured,
+  getSupabaseSessionEmail,
+  signInSupabaseEmail,
+  signOutSupabase,
+  testSupabaseConnection,
+} from '../../utils/supabaseClient';
 import { DisplayTextSizes } from '../../types';
 
 export const SettingsView: React.FC = () => {
@@ -287,6 +293,53 @@ export const SettingsView: React.FC = () => {
   const [editingUnitValue, setEditingUnitValue] = useState('');
 
   const supabaseReady = isSupabaseConfigured();
+  const [supabaseUserEmail, setSupabaseUserEmail] = useState<string | null>(null);
+  const [supaEmailInput, setSupaEmailInput] = useState('');
+  const [supaPasswordInput, setSupaPasswordInput] = useState('');
+  const [supaAuthBusy, setSupaAuthBusy] = useState(false);
+
+  useEffect(() => {
+    if (!supabaseReady) return;
+    let active = true;
+    getSupabaseSessionEmail().then((em) => {
+      if (active) setSupabaseUserEmail(em);
+    });
+    return () => {
+      active = false;
+    };
+  }, [supabaseReady, isOnline]);
+
+  const handleTestSupabase = async () => {
+    setIsFirebaseSyncing(true);
+    setFirebaseMsg(null);
+    const res = await testSupabaseConnection();
+    setSupabaseUserEmail(res.email);
+    setIsFirebaseSyncing(false);
+    setFirebaseMsg({ text: res.message, type: res.ok ? 'success' : 'error' });
+  };
+
+  const handleSupabaseSignIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!supaEmailInput.trim() || !supaPasswordInput) return;
+    setSupaAuthBusy(true);
+    setFirebaseMsg(null);
+    const res = await signInSupabaseEmail(supaEmailInput, supaPasswordInput);
+    setSupaAuthBusy(false);
+    if (res.success) {
+      setSupabaseUserEmail(res.email || supaEmailInput.trim().toLowerCase());
+      setSupaPasswordInput('');
+      const check = await testSupabaseConnection();
+      setFirebaseMsg({ text: check.message, type: check.ok ? 'success' : 'error' });
+    } else {
+      setFirebaseMsg({ text: res.error || 'Supabase sign-in failed.', type: 'error' });
+    }
+  };
+
+  const handleSupabaseSignOut = async () => {
+    await signOutSupabase();
+    setSupabaseUserEmail(null);
+    setFirebaseMsg({ text: 'Signed out of Supabase cloud session.', type: 'success' });
+  };
 
   const handleSyncFirebase = async () => {
     if (!canManageCloudSync) return;
@@ -885,12 +938,77 @@ export const SettingsView: React.FC = () => {
               <span>Pull</span>
             </button>
 
+            <button
+              type="button"
+              onClick={handleTestSupabase}
+              disabled={isFirebaseSyncing || syncStatus === 'syncing'}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 text-slate-200 transition-colors"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+              <span>Test Connection</span>
+            </button>
+
             {!canManageCloudSync && (
               <span className="text-[11px] text-amber-400">
                 Restricted to authorized accounts.
               </span>
             )}
           </div>
+
+          {supabaseReady && (
+            <div className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800 space-y-2.5 text-xs">
+              {supabaseUserEmail ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span className="text-slate-300 truncate">
+                      Cloud session: <strong className="text-white">{supabaseUserEmail}</strong>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSupabaseSignOut}
+                    className="px-3 py-1 rounded-lg text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 transition-colors"
+                  >
+                    Sign Out Cloud
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleSupabaseSignIn} className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-amber-300">
+                      Sign in with your Supabase Auth account to enable cloud sync
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="email"
+                      value={supaEmailInput}
+                      onChange={(e) => setSupaEmailInput(e.target.value)}
+                      placeholder="Supabase user email"
+                      required
+                      className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                    />
+                    <input
+                      type="password"
+                      value={supaPasswordInput}
+                      onChange={(e) => setSupaPasswordInput(e.target.value)}
+                      placeholder="Password"
+                      required
+                      className="px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={supaAuthBusy || !isOnline}
+                      className="px-3 py-2 rounded-lg text-xs font-bold bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 transition-colors"
+                    >
+                      {supaAuthBusy ? 'Signing in...' : 'Connect Cloud'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
 
           {/* Collapsible Conflict Resolution Log */}
           <details className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 text-xs group">

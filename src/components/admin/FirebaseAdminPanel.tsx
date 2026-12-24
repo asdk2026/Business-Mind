@@ -675,10 +675,10 @@ export const FirebaseAdminPanel: React.FC = () => {
                 </div>
                 <div>
                   <h2 className="text-sm sm:text-base font-bold text-white">
-                    {isBn ? 'নতুন স্টাফ / ম্যানেজার অ্যাকাউন্ট তৈরি' : 'Create New Local Staff Account'}
+                    {isBn ? 'নতুন স্টাফ / ম্যানেজার প্রোফাইল তৈরি' : 'Create Staff Profile'}
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Admin-only creation — configures local login & module permissions
+                    Configures role & module permissions (create login credentials in Supabase Auth)
                   </p>
                 </div>
               </div>

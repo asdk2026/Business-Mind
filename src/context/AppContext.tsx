@@ -45,8 +45,7 @@ import {
 import {
   getDefaultLocalAdmin,
   getLocalUsersList,
-  signInLocalEmail,
-  bootstrapLocalRootAdmin,
+  upsertSyncedLocalUser,
   signOutLocalSession,
   createLocalStaffUser,
   updateLocalStaffUser,
@@ -57,6 +56,7 @@ import {
 } from '../utils/localService';
 import {
   isSupabaseConfigured,
+  getSupabaseSessionUser,
   signInSupabaseEmail,
   signOutSupabase,
   pushStoreToSupabase,
@@ -76,10 +76,6 @@ import {
   getSqliteStats,
   recordConflictsToSqlite,
   getRecentConflictsFromSqlite,
-  hasOfflineUnlockPin,
-  setOfflineUnlockPin,
-  clearOfflineUnlockPin,
-  verifyOfflineUnlockPin,
   scheduleSqlitePersist,
 } from '../utils/sqlite';
 import { warmImageCache } from '../utils/imageCache';
@@ -164,8 +160,6 @@ interface AppContextType {
   hasModuleAccess: (module: AppNavigationModule) => boolean;
   hasActionPermission: (action: keyof ActionPermissions) => boolean;
   loginWithEmail: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
-  loginWithGoogle: () => Promise<{ success: boolean; error?: string }>;
-  bootstrapRootAdmin: (email: string, password: string, name: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
   createStaffUser: (params: {
     name: string;
@@ -200,16 +194,6 @@ interface AppContextType {
   syncToFirebase: () => Promise<boolean>;
   syncFromFirebase: () => Promise<boolean>;
   lastFirebaseSync: string | null;
-
-  // Offline Security & PIN Unlock
-  cachedOfflineUser: UserAccount | null;
-  hasOfflinePin: boolean;
-  isSessionLockedOffline: boolean;
-  authTimedOutOffline: boolean;
-  unlockOfflineSession: (pin?: string) => Promise<{ success: boolean; error?: string }>;
-  setOfflinePin: (pin: string) => Promise<{ success: boolean; error?: string }>;
-  removeOfflinePin: () => void;
-  lockSessionOffline: () => void;
 
   // SQLite Engine, Rolling Snapshots, Conflict Log & Data Recovery
   sqliteStats: SqliteStats;
@@ -263,33 +247,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     getLocal<SyncLog[]>(STORAGE_KEYS.SYNC_LOGS, INITIAL_SYNC_LOGS)
   );
 
-  // Local Cached Session & PIN Security (Synchronous boot — zero cloud dependency)
-  const initialCachedUser = useMemo(() => {
+  // Auth & RBAC state (Supabase Auth when configured; direct preview workspace when unconfigured)
+  const supabaseConfigured = isSupabaseConfigured();
+  const initialPreviewUser = useMemo(() => {
+    if (supabaseConfigured) return null;
     const cached = getAnyCachedAuthUser();
     if (cached) return cached;
     const defaultAdmin = getDefaultLocalAdmin();
     setCachedAuthUser(defaultAdmin);
     return defaultAdmin;
-  }, []);
-  const initialHasPin = useMemo(
-    () => (initialCachedUser ? hasOfflineUnlockPin(initialCachedUser.uid) : hasOfflineUnlockPin()),
-    [initialCachedUser]
-  );
+  }, [supabaseConfigured]);
 
-  // Local Auth & RBAC state
-  const [authLoading] = useState<boolean>(false);
+  const [authLoading, setAuthLoading] = useState<boolean>(supabaseConfigured);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [currentUser, setCurrentUser] = useState<UserAccount | null>(() =>
-    initialHasPin ? null : initialCachedUser
-  );
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(initialPreviewUser);
   const [users, setUsers] = useState<UserAccount[]>(() => getLocalUsersList());
   const [showLoginModal, setShowLoginModal] = useState(false);
 
-  const [cachedOfflineUser, setCachedOfflineUser] = useState<UserAccount | null>(initialCachedUser);
-  const [isSessionLockedOffline, setIsSessionLockedOffline] = useState<boolean>(initialHasPin);
-  const [authTimedOutOffline, setAuthTimedOutOffline] = useState<boolean>(false);
-  const [hasOfflinePin, setHasOfflinePin] = useState<boolean>(initialHasPin);
-  const unlockedViaOfflineRef = useRef<boolean>(!initialHasPin);
+  // Restore active Supabase Auth session on boot when configured
+  useEffect(() => {
+    if (!supabaseConfigured) {
+      setAuthLoading(false);
+      return;
+    }
+    let active = true;
+    getSupabaseSessionUser()
+      .then(async (sessionUser) => {
+        if (!active) return;
+        if (sessionUser) {
+          const profile = await upsertSyncedLocalUser(sessionUser.email, sessionUser.id);
+          if (!active) return;
+          setCurrentUser(profile);
+          setUsers(getLocalUsersList());
+        } else {
+          setCurrentUser(null);
+        }
+      })
+      .catch(() => {
+        if (active) setCurrentUser(null);
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [supabaseConfigured]);
 
   // SQLite Engine Diagnostics, Rolling Snapshots & Conflict Log
   const [sqliteStats, setSqliteStats] = useState<SqliteStats>(() => getSqliteStats());
@@ -1678,19 +1681,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [refreshSqliteDiagnostics]
   );
 
-  // Local Auth Actions & Offline Session/PIN Unlock
+  // Supabase Auth Sign-In / Sign-Out (no local password or PIN login)
   const loginWithEmail = useCallback(async (email: string, password: string) => {
     setAuthError(null);
+    if (!isSupabaseConfigured()) {
+      const msg = 'Supabase is not configured yet. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.';
+      setAuthError(msg);
+      return { success: false, error: msg };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      const msg = 'You are offline. Connect to the internet to sign in with Supabase.';
+      setAuthError(msg);
+      return { success: false, error: msg };
+    }
     try {
-      const profile = await signInLocalEmail(email, password);
-      setCurrentUser(profile);
-      setCachedOfflineUser(profile);
-      setHasOfflinePin(hasOfflineUnlockPin(profile.uid));
-      setIsSessionLockedOffline(false);
-      // If Supabase is configured & online, establish authenticated Supabase session for RLS sync
-      if (isSupabaseConfigured() && typeof navigator !== 'undefined' && navigator.onLine) {
-        await signInSupabaseEmail(email, password).catch(() => {});
+      const supaRes = await signInSupabaseEmail(email, password);
+      if (!supaRes.success) {
+        const msg = supaRes.error || 'Invalid email or password.';
+        setAuthError(msg);
+        return { success: false, error: msg };
       }
+      const profile = await upsertSyncedLocalUser(
+        supaRes.email || email,
+        supaRes.userId
+      );
+      setCurrentUser(profile);
+      setUsers(getLocalUsersList());
       return { success: true };
     } catch (err: any) {
       const msg = err?.message || 'Sign in failed.';
@@ -1699,94 +1715,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const loginWithGoogle = useCallback(async () => {
-    const msg = 'Google sign-in is disabled (no cloud project connected). Use local Email/Password or PIN unlock.';
-    setAuthError(msg);
-    return { success: false, error: msg };
-  }, []);
-
-  const bootstrapRootAdmin = useCallback(async (email: string, password: string, name: string) => {
-    setAuthError(null);
-    try {
-      const profile = await bootstrapLocalRootAdmin(email, password, name);
-      setCurrentUser(profile);
-      setCachedOfflineUser(profile);
-      setUsers(getLocalUsersList());
-      setHasOfflinePin(hasOfflineUnlockPin(profile.uid));
-      setIsSessionLockedOffline(false);
-      return { success: true };
-    } catch (err: any) {
-      const msg = err?.message || 'Root Admin setup failed.';
-      setAuthError(msg);
-      return { success: false, error: msg };
-    }
-  }, []);
-
-  const unlockOfflineSession = useCallback(
-    async (pin?: string): Promise<{ success: boolean; error?: string }> => {
-      const cached = cachedOfflineUser || getAnyCachedAuthUser();
-      if (!cached) {
-        return {
-          success: false,
-          error: 'No cached session found. Connect to the internet once to sign in first.',
-        };
-      }
-      if (hasOfflineUnlockPin(cached.uid)) {
-        if (!pin || !pin.trim()) {
-          return { success: false, error: 'Please enter your Offline Unlock PIN.' };
-        }
-        const ok = await verifyOfflineUnlockPin(cached.uid, pin);
-        if (!ok) {
-          return { success: false, error: 'Incorrect Offline PIN. Please try again.' };
-        }
-      }
-      unlockedViaOfflineRef.current = true;
-      setAuthTimedOutOffline(false);
-      setCurrentUser(cached);
-      setCachedOfflineUser(cached);
-      setIsSessionLockedOffline(false);
-      setAuthError(null);
-      return { success: true };
-    },
-    [cachedOfflineUser]
-  );
-
-  const setOfflinePin = useCallback(
-    async (pin: string): Promise<{ success: boolean; error?: string }> => {
-      const user = currentUser || cachedOfflineUser;
-      if (!user) {
-        return { success: false, error: 'No active user account to bind PIN.' };
-      }
-      const clean = pin.trim();
-      if (!/^\d{4,6}$/.test(clean)) {
-        return { success: false, error: 'PIN must be 4 to 6 numeric digits.' };
-      }
-      await setOfflineUnlockPin(user.uid, clean);
-      setHasOfflinePin(true);
-      return { success: true };
-    },
-    [currentUser, cachedOfflineUser]
-  );
-
-  const removeOfflinePin = useCallback(() => {
-    clearOfflineUnlockPin();
-    setHasOfflinePin(false);
-  }, []);
-
-  const lockSessionOffline = useCallback(() => {
-    setShowLoginModal(false);
-    setIsSessionLockedOffline(true);
-  }, []);
-
   const logout = useCallback(async () => {
-    unlockedViaOfflineRef.current = false;
-    setAuthTimedOutOffline(false);
     await signOutSupabase();
     signOutLocalSession();
     setCurrentUser(null);
-    setCachedOfflineUser(null);
-    setIsSessionLockedOffline(false);
-    setUsers([]);
     setShowLoginModal(false);
     setActiveModule('home');
   }, []);
@@ -2495,8 +2427,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       hasModuleAccess,
       hasActionPermission,
       loginWithEmail,
-      loginWithGoogle,
-      bootstrapRootAdmin,
       logout,
       createStaffUser,
       updateStaffUser,
@@ -2517,14 +2447,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncToFirebase,
       syncFromFirebase,
       lastFirebaseSync,
-      cachedOfflineUser,
-      hasOfflinePin,
-      isSessionLockedOffline,
-      authTimedOutOffline,
-      unlockOfflineSession,
-      setOfflinePin,
-      removeOfflinePin,
-      lockSessionOffline,
       sqliteStats,
       snapshots,
       conflicts,
@@ -2584,8 +2506,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       hasModuleAccess,
       hasActionPermission,
       loginWithEmail,
-      loginWithGoogle,
-      bootstrapRootAdmin,
       logout,
       createStaffUser,
       updateStaffUser,
@@ -2606,14 +2526,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       syncToFirebase,
       syncFromFirebase,
       lastFirebaseSync,
-      cachedOfflineUser,
-      hasOfflinePin,
-      isSessionLockedOffline,
-      authTimedOutOffline,
-      unlockOfflineSession,
-      setOfflinePin,
-      removeOfflinePin,
-      lockSessionOffline,
       sqliteStats,
       snapshots,
       conflicts,

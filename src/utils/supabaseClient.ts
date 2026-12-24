@@ -45,19 +45,23 @@ export function getSupabaseClient(): SupabaseClient | null {
 export async function signInSupabaseEmail(
   email: string,
   password: string
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; userId?: string; email?: string }> {
   const client = getSupabaseClient();
   if (!client) {
     return { success: false, error: 'Supabase is not configured.' };
   }
-  const { error } = await client.auth.signInWithPassword({
+  const { data, error } = await client.auth.signInWithPassword({
     email: email.trim().toLowerCase(),
     password,
   });
   if (error) {
     return { success: false, error: error.message };
   }
-  return { success: true };
+  return {
+    success: true,
+    userId: data.user?.id,
+    email: data.user?.email || email.trim().toLowerCase(),
+  };
 }
 
 export async function signOutSupabase(): Promise<void> {
@@ -78,6 +82,104 @@ export async function hasActiveSupabaseSession(): Promise<boolean> {
     return Boolean(data.session?.user);
   } catch {
     return false;
+  }
+}
+
+export async function getSupabaseSessionEmail(): Promise<string | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data } = await client.auth.getSession();
+    return data.session?.user?.email || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getSupabaseSessionUser(): Promise<{ id: string; email: string } | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data } = await client.auth.getSession();
+    const user = data.session?.user;
+    if (!user?.email) return null;
+    return { id: user.id, email: user.email };
+  } catch {
+    return null;
+  }
+}
+
+export async function testSupabaseConnection(): Promise<{
+  ok: boolean;
+  configured: boolean;
+  authenticated: boolean;
+  email: string | null;
+  message: string;
+}> {
+  if (!isSupabaseConfigured()) {
+    return {
+      ok: false,
+      configured: false,
+      authenticated: false,
+      email: null,
+      message: 'VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY are not set yet.',
+    };
+  }
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      ok: false,
+      configured: true,
+      authenticated: false,
+      email: null,
+      message: 'Device is offline. Local SQLite is active.',
+    };
+  }
+  const client = getSupabaseClient();
+  if (!client) {
+    return {
+      ok: false,
+      configured: false,
+      authenticated: false,
+      email: null,
+      message: 'Supabase client failed to initialize.',
+    };
+  }
+  const email = await getSupabaseSessionEmail();
+  if (!email) {
+    return {
+      ok: false,
+      configured: true,
+      authenticated: false,
+      email: null,
+      message: 'Supabase keys detected. Sign in with your Supabase Auth email & password to enable RLS sync.',
+    };
+  }
+  try {
+    const { error } = await client.from('settings').select('business_id').limit(1);
+    if (error) {
+      return {
+        ok: false,
+        configured: true,
+        authenticated: true,
+        email,
+        message: `Connected as ${email}, but database check failed: ${error.message}`,
+      };
+    }
+    return {
+      ok: true,
+      configured: true,
+      authenticated: true,
+      email,
+      message: `Connected to Supabase PostgreSQL as ${email}. Ready to sync all 11 tables.`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      configured: true,
+      authenticated: true,
+      email,
+      message: err?.message || 'Unable to reach Supabase server.',
+    };
   }
 }
 

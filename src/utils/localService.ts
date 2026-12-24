@@ -26,39 +26,6 @@ import {
   QueuedCloudDeletion,
 } from './db';
 
-const LOCAL_PASSWORDS_KEY = 'bm_local_pw_hashes_v1';
-
-async function hashLocalPassword(password: string): Promise<string> {
-  try {
-    if (typeof crypto !== 'undefined' && crypto.subtle) {
-      const encoder = new TextEncoder();
-      const data = encoder.encode(`bm_local_salt_${password}`);
-      const digest = await crypto.subtle.digest('SHA-256', data);
-      return Array.from(new Uint8Array(digest))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
-    }
-  } catch {
-    // Fallback below if Web Crypto is unavailable
-  }
-  let hash = 5381;
-  for (let i = 0; i < password.length; i++) {
-    hash = ((hash << 5) + hash) ^ password.charCodeAt(i);
-  }
-  return `fb_${(hash >>> 0).toString(16)}`;
-}
-
-function getStoredPasswordHashes(): Record<string, string> {
-  return getLocal<Record<string, string>>(LOCAL_PASSWORDS_KEY, {});
-}
-
-function saveStoredPasswordHash(email: string, hash: string): void {
-  const normalized = email.trim().toLowerCase();
-  const current = getStoredPasswordHashes();
-  current[normalized] = hash;
-  setLocal(LOCAL_PASSWORDS_KEY, current);
-}
-
 export function getDefaultLocalAdmin(): UserAccount {
   const now = new Date().toISOString();
   return {
@@ -114,68 +81,38 @@ export function setCachedAuthUser(user: UserAccount | null): void {
   setLocal(STORAGE_KEYS.CACHED_AUTH_USER, user);
 }
 
-export async function signInLocalEmail(
+export async function upsertSyncedLocalUser(
   email: string,
-  password: string
-): Promise<UserAccount> {
-  const normalizedEmail = email.trim().toLowerCase();
-  const users = getLocalUsersList();
-  const matched = users.find((u) => u.email.toLowerCase() === normalizedEmail);
-  if (!matched) {
-    throw new Error('Account not found on this device.');
-  }
-  if (!matched.isActive) {
-    throw new Error('Your account has been suspended by Admin.');
-  }
-  const hashes = getStoredPasswordHashes();
-  const storedHash = hashes[normalizedEmail];
-  if (storedHash) {
-    const candidateHash = await hashLocalPassword(password);
-    if (candidateHash !== storedHash) {
-      throw new Error('Incorrect password. Please try again.');
-    }
-  }
-  const updated: UserAccount = {
-    ...matched,
-    last_login: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  };
-  setCachedAuthUser(updated);
-  return updated;
-}
-
-export async function bootstrapLocalRootAdmin(
-  email: string,
-  password: string,
-  name: string
+  uid?: string
 ): Promise<UserAccount> {
   const normalizedEmail = email.trim().toLowerCase();
   const now = new Date().toISOString();
   const users = getLocalUsersList();
   const existingIdx = users.findIndex((u) => u.email.toLowerCase() === normalizedEmail);
+  const existing = existingIdx >= 0 ? users[existingIdx] : null;
 
-  const adminUser: UserAccount = {
-    uid: existingIdx >= 0 ? users[existingIdx].uid : 'local_root_admin',
+  const profile: UserAccount = {
+    uid: existing?.uid || uid || 'supabase_admin',
     email: normalizedEmail,
-    name: name.trim() || 'Primary Admin',
-    role: 'admin',
-    isActive: true,
-    permissions: structuredClone(ADMIN_PERMISSIONS),
-    created_at: existingIdx >= 0 ? users[existingIdx].created_at : now,
+    name: existing?.name || normalizedEmail.split('@')[0] || 'Admin',
+    role: existing ? existing.role : 'admin',
+    isActive: existing ? existing.isActive : true,
+    permissions: existing
+      ? normalizePermissions(existing.role, existing.permissions)
+      : structuredClone(ADMIN_PERMISSIONS),
+    created_at: existing?.created_at || now,
     updated_at: now,
     last_login: now,
   };
 
-  const nextUsers =
-    existingIdx >= 0
-      ? users.map((u, idx) => (idx === existingIdx ? adminUser : u))
-      : [adminUser, ...users];
-
-  setLocal(STORAGE_KEYS.CACHED_USERS_LIST, nextUsers);
-  const hash = await hashLocalPassword(password);
-  saveStoredPasswordHash(normalizedEmail, hash);
-  setCachedAuthUser(adminUser);
-  return adminUser;
+  if (existingIdx >= 0) {
+    users[existingIdx] = profile;
+  } else {
+    users.push(profile);
+  }
+  setLocal(STORAGE_KEYS.CACHED_USERS_LIST, users);
+  setCachedAuthUser(profile);
+  return profile;
 }
 
 export async function createLocalStaffUser(params: {
@@ -207,10 +144,6 @@ export async function createLocalStaffUser(params: {
   };
   const nextUsers = [...users, newUser];
   setLocal(STORAGE_KEYS.CACHED_USERS_LIST, nextUsers);
-  if (params.password) {
-    const hash = await hashLocalPassword(params.password);
-    saveStoredPasswordHash(normalizedEmail, hash);
-  }
   return newUser;
 }
 
